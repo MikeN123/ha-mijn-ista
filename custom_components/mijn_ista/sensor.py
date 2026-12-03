@@ -389,7 +389,7 @@ def _build_sensors(
                             }
                             for entry in c.monthly
                             if not (entry.year == me.year and entry.month == me.month)
-                        ][:12],
+                        ][: coordinator.months_history],
                     }
                     if (me := _find_month(c.monthly, s)) is not None
                     else {}

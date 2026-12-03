@@ -44,6 +44,19 @@ async def async_get_config_entry_diagnostics(
                 "last_update_success": coordinator.last_update_success,
                 "properties": properties,
             },
+            "history": {
+                cuid[:8] + "…": {
+                    sid: {
+                        "obs_months": {k: len(v) for k, v in svc["obs"].items()},
+                        "final_months": len(svc["finals"]),
+                        "readings": svc["readings"],
+                        "totals": svc["totals"],
+                    }
+                    for sid, svc in hist.items()
+                    if isinstance(svc, dict)
+                }
+                for cuid, hist in (coordinator.history.data or {}).items()
+            },
         },
         _REDACT,
     )

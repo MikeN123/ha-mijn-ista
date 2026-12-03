@@ -11,11 +11,21 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from mijn_ista_api import MijnIstaAPI, MijnIstaAuthError, MijnIstaConnectionError
-from .const import CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL, DOMAIN
+from .const import (
+    CONF_MONTHS_HISTORY,
+    CONF_UPDATE_INTERVAL,
+    DEFAULT_MONTHS_HISTORY,
+    DEFAULT_UPDATE_INTERVAL,
+    DOMAIN,
+    RETRY_DELAY,
+    STALE_DATA_MAX_AGE,
+)
+from .statistics import HistoryStore, record, write_statistics
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -292,6 +302,12 @@ class MijnIstaCoordinator(DataUpdateCoordinator):
         # is not blocked for a full minute. Subsequent scheduled updates use
         # full polling for complete history.
         self._first_refresh_done = False
+        self._entry_id = entry.entry_id
+        self.months_history: int = int(
+            entry.options.get(CONF_MONTHS_HISTORY, DEFAULT_MONTHS_HISTORY)
+        )
+        self._last_success: Any = None
+        self.history = HistoryStore(hass, entry.entry_id, entry.unique_id)
         super().__init__(
             hass=hass,
             logger=_LOGGER,
@@ -304,10 +320,118 @@ class MijnIstaCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self) -> dict[str, CustomerData]:
         try:
-            async with asyncio.timeout(100):
-                return await self._fetch_all()
-        except TimeoutError as exc:
-            raise UpdateFailed("mijn.ista.nl data fetch timed out after 100s") from exc
+            data = await self._fetch_with_retry()
+        except UpdateFailed as exc:
+            # Keep serving the last good data for a while: ista data changes
+            # at most a few times a day, so a failed poll (often a transient
+            # DNS or network hiccup) should not make every sensor unavailable.
+            age = dt_util.utcnow() - self._last_success if self._last_success else None
+            if self.data is not None and age is not None and age < timedelta(
+                hours=STALE_DATA_MAX_AGE
+            ):
+                _LOGGER.warning(
+                    "mijn.ista.nl: update failed (%s); keeping data from %s",
+                    exc,
+                    dt_util.as_local(self._last_success).strftime("%Y-%m-%d %H:%M"),
+                )
+                return self.data
+            raise
+
+        self._last_success = dt_util.utcnow()
+        try:
+            await self._update_statistics(data)
+        except Exception:  # noqa: BLE001 - statistics must never break sensors
+            _LOGGER.exception("mijn.ista.nl: could not update daily statistics")
+        return data
+
+    async def _fetch_with_retry(self) -> dict[str, CustomerData]:
+        """Fetch once, and once more after a short delay on connection errors."""
+        for attempt in (1, 2):
+            try:
+                async with asyncio.timeout(100):
+                    return await self._fetch_all()
+            except TimeoutError as exc:
+                err: UpdateFailed = UpdateFailed(
+                    "mijn.ista.nl data fetch timed out after 100s"
+                )
+                err.__cause__ = exc
+            except UpdateFailed as exc:
+                err = exc
+            if attempt == 1:
+                _LOGGER.debug("mijn.ista.nl: fetch failed (%s), retrying", err)
+                await asyncio.sleep(RETRY_DELAY)
+        raise err
+
+    async def _update_statistics(self, data: dict[str, CustomerData]) -> None:
+        """Record this fetch in the history and rewrite the daily statistics."""
+        history = await self.history.async_load()
+        today = dt_util.now().date()
+        for cuid, customer in data.items():
+            cust_hist = self.history.customer(cuid)
+            if not cust_hist.get("_seeded"):
+                await self._seed_from_recorder(cuid, customer, cust_hist)
+                cust_hist["_seeded"] = True
+            record(cust_hist, customer, today)
+            write_statistics(self.hass, customer, cust_hist, today)
+        if history is not None:
+            await self.history.async_save()
+
+    async def _seed_from_recorder(
+        self, cuid: str, customer: CustomerData, cust_hist: dict[str, Any]
+    ) -> None:
+        """Seed daily month-to-date observations from the month sensor's history.
+
+        Before this version only the latest month-to-date value was kept, but
+        Home Assistant itself recorded it daily. Reading that back once gives
+        the daily series real detail for the months already in the recorder.
+        The value seen on day D covers the days before D.
+        """
+        if "recorder" not in self.hass.config.components:
+            return
+        from homeassistant.components.recorder import get_instance  # noqa: PLC0415
+        from homeassistant.components.recorder.statistics import (  # noqa: PLC0415
+            statistics_during_period,
+        )
+
+        registry = er.async_get(self.hass)
+        start = dt_util.utcnow() - timedelta(days=400)
+        for sid in {s for me in customer.monthly for s in me.services}:
+            entity_id = registry.async_get_entity_id(
+                "sensor", DOMAIN, f"{DOMAIN}_{cuid}_svc{sid}_month_latest"
+            )
+            if entity_id is None:
+                continue
+            stats = await get_instance(self.hass).async_add_executor_job(
+                statistics_during_period,
+                self.hass,
+                start,
+                None,
+                {entity_id},
+                "day",
+                None,
+                {"state"},
+            )
+            obs = cust_hist.setdefault(
+                str(sid), {"obs": {}, "finals": {}, "readings": {}, "totals": {}}
+            )["obs"]
+            count = 0
+            for row in stats.get(entity_id, []):
+                state = row.get("state")
+                if state is None:
+                    continue
+                day = dt_util.as_local(
+                    dt_util.utc_from_timestamp(row["start"])
+                    if isinstance(row["start"], (int, float))
+                    else row["start"]
+                ).date()
+                if day.day == 1:
+                    continue  # the month value resets during the 1st
+                key = f"{day.year}-{day.month:02d}"
+                obs.setdefault(key, {}).setdefault(day.isoformat(), float(state))
+                count += 1
+            _LOGGER.debug(
+                "mijn.ista.nl: seeded %d daily observations from %s", count, entity_id
+            )
 
     async def _fetch_all(self) -> dict[str, CustomerData]:
         try:

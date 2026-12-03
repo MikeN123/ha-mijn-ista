@@ -119,6 +119,41 @@ Building average sensors show the average consumption for your entire building o
 
 ---
 
+### Daily statistics (this fork)
+
+Besides the sensors, the integration writes two long-term statistics per
+service, one row per day at local midnight:
+
+| Statistic | Contents |
+|---|---|
+| `mijn_ista:<property>_<service>_daily` | Days covered by meter readings. ista's daily estimates are scaled so that every interval between two readings adds up exactly to the meter difference. |
+| `mijn_ista:<property>_<service>_provisional` | Days after the last meter reading: ista's raw estimate. These move to `_daily` once the next reading arrives, and may change slightly. |
+
+Use them in a Statistics graph card with `period: day` and `stat_types: [change]`
+(stack the two series to see confirmed and provisional days together).
+
+How the days are built:
+
+* The month-to-date estimate seen on day D covers the days before D, so each
+  day's estimate is the difference between two consecutive days.
+* ista closes a month at the last estimate it published, which leaves the last
+  day of the month at zero; that day gets the month's average daily estimate
+  instead, and meter scaling then corrects it.
+* Months without daily observations (older history) are spread evenly.
+* On first start, daily observations are seeded once from Home Assistant's own
+  recorded history of the *Month* sensor, so recent months keep their detail.
+
+### Resilience
+
+A failed poll is retried once after 30 seconds. If it still fails, the last
+good data is kept for up to 24 hours instead of making every sensor
+unavailable.
+
+### Options
+
+*Months of history in attributes* (default 24, max 48) sets how many past
+months the *Month* sensor exposes in its `prior_months` attribute.
+
 ## Notes and limitations
 
 - **Update frequency**: mijn.ista.nl data is updated every 3 days for smart meters, or monthly for traditional meters. Setting the poll interval shorter than 24 hours will not produce more up-to-date data.

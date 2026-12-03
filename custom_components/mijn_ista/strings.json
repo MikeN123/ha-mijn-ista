@@ -34,7 +34,8 @@
       "init": {
         "title": "mijn.ista.nl options",
         "data": {
-          "update_interval": "Update interval (hours)"
+          "update_interval": "Update interval (hours)",
+          "months_history": "Months of history in attributes"
         }
       }
     }

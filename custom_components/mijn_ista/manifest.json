@@ -1,11 +1,18 @@
 {
   "domain": "mijn_ista",
   "name": "ista Nederland (mijn.ista.nl)",
-  "codeowners": ["@aalaei"],
+  "after_dependencies": [
+    "recorder"
+  ],
+  "codeowners": [
+    "@aalaei"
+  ],
   "config_flow": true,
-  "documentation": "https://github.com/aalaei/ha-mijn-ista",
+  "documentation": "https://github.com/MikeN123/ha-mijn-ista",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/aalaei/ha-mijn-ista/issues",
-  "requirements": ["mijn-ista-api==0.2.2"],
-  "version": "1.0.6"
+  "issue_tracker": "https://github.com/MikeN123/ha-mijn-ista/issues",
+  "requirements": [
+    "mijn-ista-api==0.2.2"
+  ],
+  "version": "1.1.4"
 }

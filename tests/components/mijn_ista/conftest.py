@@ -233,3 +233,10 @@ def mock_api():
         instance.get_consumption_values = AsyncMock(return_value={})
         instance.get_consumption_averages = AsyncMock(return_value=MOCK_AVG_VALUES)
         yield instance
+
+
+@pytest.fixture(autouse=True)
+def no_retry_delay():
+    """Skip the coordinator's retry delay in tests."""
+    with patch("custom_components.mijn_ista.coordinator.RETRY_DELAY", 0):
+        yield

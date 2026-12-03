@@ -34,7 +34,8 @@
       "init": {
         "title": "mijn.ista.nl opties",
         "data": {
-          "update_interval": "Update-interval (uren)"
+          "update_interval": "Update-interval (uren)",
+          "months_history": "Maanden historie in attributen"
         }
       }
     }

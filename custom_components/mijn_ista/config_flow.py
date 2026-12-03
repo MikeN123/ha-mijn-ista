@@ -21,7 +21,13 @@ from homeassistant.helpers.selector import (
 )
 
 from mijn_ista_api import MijnIstaAPI, MijnIstaAuthError, MijnIstaConnectionError
-from .const import CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL, DOMAIN
+from .const import (
+    CONF_MONTHS_HISTORY,
+    CONF_UPDATE_INTERVAL,
+    DEFAULT_MONTHS_HISTORY,
+    DEFAULT_UPDATE_INTERVAL,
+    DOMAIN,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -147,7 +153,12 @@ class MijnIstaOptionsFlowHandler(config_entries.OptionsFlowWithConfigEntry):
         if user_input is not None:
             return self.async_create_entry(
                 title="",
-                data={CONF_UPDATE_INTERVAL: int(user_input[CONF_UPDATE_INTERVAL])},
+                data={
+                    CONF_UPDATE_INTERVAL: int(user_input[CONF_UPDATE_INTERVAL]),
+                    CONF_MONTHS_HISTORY: int(
+                        user_input.get(CONF_MONTHS_HISTORY, DEFAULT_MONTHS_HISTORY)
+                    ),
+                },
             )
 
         schema = vol.Schema(
@@ -160,6 +171,16 @@ class MijnIstaOptionsFlowHandler(config_entries.OptionsFlowWithConfigEntry):
                 ): NumberSelector(
                     NumberSelectorConfig(
                         mode=NumberSelectorMode.SLIDER, min=1, max=24, step=1
+                    )
+                ),
+                vol.Required(
+                    CONF_MONTHS_HISTORY,
+                    default=self.options.get(
+                        CONF_MONTHS_HISTORY, DEFAULT_MONTHS_HISTORY
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        mode=NumberSelectorMode.BOX, min=12, max=48, step=1
                     )
                 ),
             }
