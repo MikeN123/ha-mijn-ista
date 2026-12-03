@@ -17,8 +17,9 @@ values) and turns them into two external statistics per service:
 
 Each day is written as one hourly row at local midnight, so a statistics
 graph with ``period: day`` shows the day's consumption on the right date.
-Both series are rewritten in full on every update, which keeps them
-consistent when provisional days become confirmed.
+Statistics are running sums, so when a day changes every later row changes
+too. Only rows from the first changed day on are written; normally that is
+the last few days, or the interval since the previous meter reading.
 
 The computation is a pure function (``build_daily_series``) so it can be
 unit-tested without Home Assistant.
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 from datetime import date, datetime, time, timedelta
 import logging
 from typing import Any
@@ -288,65 +290,140 @@ def statistic_ids(cuid: str, description: str) -> tuple[str, str]:
     return f"{base}_daily", f"{base}_provisional"
 
 
-def _rows(days: list[date], values: list[float]) -> list[dict[str, Any]]:
-    rows = []
-    cumulative = 0.0
-    for d, v in zip(days, values):
-        cumulative += v
-        start = dt_util.as_utc(
-            datetime.combine(d, time.min, tzinfo=dt_util.get_default_time_zone())
+def _local_midnight_utc(d: date) -> datetime:
+    return dt_util.as_utc(
+        datetime.combine(d, time.min, tzinfo=dt_util.get_default_time_zone())
+    )
+
+
+def _cumulative(values: list[float]) -> list[float]:
+    out: list[float] = []
+    total = 0.0
+    for v in values:
+        total += v
+        out.append(round(total, 6))
+    return out
+
+
+def first_changed(
+    days: list[date], sums: list[float], written: dict[date, float]
+) -> int | None:
+    """Index of the first day whose running sum differs from what is stored.
+
+    Statistics are a running sum, so a change on one day shifts every later
+    row; everything from that day on has to be written, nothing before it.
+    Returns None when nothing changed.
+    """
+    for i, (d, s) in enumerate(zip(days, sums)):
+        old = written.get(d)
+        if old is None or abs(old - s) > 1e-6:
+            return i
+    return None
+
+
+class StatisticsWriter:
+    """Writes the daily series, touching only rows that changed.
+
+    It remembers what it last wrote per statistic. After a restart it reads
+    the stored rows back from the recorder once (a read, not a write), so a
+    restart does not rewrite the whole history either.
+    """
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self._written: dict[str, dict[date, float]] = {}
+
+    async def _load(self, stat_id: str, since: date) -> dict[date, float]:
+        from homeassistant.components.recorder import get_instance  # noqa: PLC0415
+        from homeassistant.components.recorder.statistics import (  # noqa: PLC0415
+            statistics_during_period,
         )
-        rows.append({"start": start, "state": round(cumulative, 6), "sum": round(cumulative, 6)})
-    return rows
 
-
-def write_statistics(
-    hass: HomeAssistant, customer: Any, history: dict[str, Any], today: date
-) -> None:
-    """Rewrite the daily statistics for every service of ``customer``."""
-    if "recorder" not in hass.config.components:
-        return
-    from homeassistant.components.recorder.models import (  # noqa: PLC0415
-        StatisticMeanType,
-    )
-    from homeassistant.components.recorder.statistics import (  # noqa: PLC0415
-        async_add_external_statistics,
-    )
-
-    for svc_info in customer.services:
-        svc = history.get(str(svc_info.id))
-        unit = _UNITS.get(svc_info.unit)
-        if svc is None or unit is None:
-            continue
-        series = build_daily_series(svc, today)
-        if not series.days:
-            continue
-        label = SERVICE_NAME_TRANSLATIONS.get(svc_info.description, svc_info.description)
-        daily_id, prov_id = statistic_ids(customer.cuid, svc_info.description)
-        for stat_id, name, values in (
-            (daily_id, f"{label} daily", series.confirmed),
-            (prov_id, f"{label} daily (provisional)", series.provisional),
-        ):
-            async_add_external_statistics(
-                hass,
-                {
-                    "mean_type": StatisticMeanType.NONE,
-                    "has_sum": True,
-                    "name": name,
-                    "source": DOMAIN,
-                    "statistic_id": stat_id,
-                    "unit_class": unit[1],
-                    "unit_of_measurement": unit[0],
-                },
-                _rows(series.days, values),
+        stats = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            _local_midnight_utc(since),
+            None,
+            {stat_id},
+            "hour",
+            None,
+            {"sum"},
+        )
+        out: dict[date, float] = {}
+        for row in stats.get(stat_id, []):
+            start = row["start"]
+            when = (
+                dt_util.utc_from_timestamp(start)
+                if isinstance(start, (int, float))
+                else start
             )
-        _LOGGER.debug(
-            "mijn.ista.nl: wrote %d days for %s (%s confirmed, last provisional %s)",
-            len(series.days),
-            daily_id,
-            sum(1 for v in series.confirmed if v),
-            series.days[-1],
+            if row.get("sum") is not None:
+                out[dt_util.as_local(when).date()] = round(float(row["sum"]), 6)
+        return out
+
+    async def async_write(
+        self, customer: Any, history: dict[str, Any], today: date
+    ) -> int:
+        """Write changed rows for every service; returns the number written."""
+        if "recorder" not in self.hass.config.components:
+            return 0
+        from homeassistant.components.recorder.models import (  # noqa: PLC0415
+            StatisticMeanType,
         )
+        from homeassistant.components.recorder.statistics import (  # noqa: PLC0415
+            async_add_external_statistics,
+        )
+
+        total_rows = 0
+        for svc_info in customer.services:
+            svc = history.get(str(svc_info.id))
+            unit = _UNITS.get(svc_info.unit)
+            if svc is None or unit is None:
+                continue
+            series = build_daily_series(svc, today)
+            if not series.days:
+                continue
+            label = SERVICE_NAME_TRANSLATIONS.get(
+                svc_info.description, svc_info.description
+            )
+            daily_id, prov_id = statistic_ids(customer.cuid, svc_info.description)
+            for stat_id, name, values in (
+                (daily_id, f"{label} daily", series.confirmed),
+                (prov_id, f"{label} daily (provisional)", series.provisional),
+            ):
+                sums = _cumulative(values)
+                if stat_id not in self._written:
+                    self._written[stat_id] = await self._load(stat_id, series.days[0])
+                written = self._written[stat_id]
+                index = first_changed(series.days, sums, written)
+                if index is None:
+                    continue
+                rows = [
+                    {"start": _local_midnight_utc(d), "state": s, "sum": s}
+                    for d, s in zip(series.days[index:], sums[index:])
+                ]
+                async_add_external_statistics(
+                    self.hass,
+                    {
+                        "mean_type": StatisticMeanType.NONE,
+                        "has_sum": True,
+                        "name": name,
+                        "source": DOMAIN,
+                        "statistic_id": stat_id,
+                        "unit_class": unit[1],
+                        "unit_of_measurement": unit[0],
+                    },
+                    rows,
+                )
+                written.update(zip(series.days[index:], sums[index:]))
+                total_rows += len(rows)
+                _LOGGER.debug(
+                    "mijn.ista.nl: wrote %d rows for %s from %s",
+                    len(rows),
+                    stat_id,
+                    series.days[index],
+                )
+        return total_rows
 
 
 class HistoryStore:
@@ -377,19 +454,40 @@ class HistoryStore:
             else None
         )
         self.data: dict[str, dict[str, Any]] | None = None
+        self._saved: str | None = None
+        self._from_legacy = False
 
     async def async_load(self) -> dict[str, dict[str, Any]]:
         if self.data is None:
             data = await self._store.async_load()
+            self._from_legacy = False
             if data is None and self._legacy is not None:
                 data = await self._legacy.async_load()
+                self._from_legacy = data is not None
             self.data = data or {}
+            # A file found under the old entry-keyed name still has to be
+            # written under the new name once.
+            self._saved = (
+                self._fingerprint() if data is not None and not self._from_legacy else None
+            )
         return self.data
+
+    def _fingerprint(self) -> str:
+        return hashlib.sha256(
+            json.dumps(self.data, sort_keys=True).encode()
+        ).hexdigest()
 
     def customer(self, cuid: str) -> dict[str, Any]:
         assert self.data is not None
         return self.data.setdefault(cuid, empty_history())
 
-    async def async_save(self) -> None:
-        if self.data is not None:
-            await self._store.async_save(self.data)
+    async def async_save(self) -> bool:
+        """Save only when the history changed since it was loaded or saved."""
+        if self.data is None:
+            return False
+        fingerprint = self._fingerprint()
+        if fingerprint == self._saved:
+            return False
+        await self._store.async_save(self.data)
+        self._saved = fingerprint
+        return True

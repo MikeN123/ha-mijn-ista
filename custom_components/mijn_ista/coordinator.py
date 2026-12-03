@@ -25,7 +25,7 @@ from .const import (
     RETRY_DELAY,
     STALE_DATA_MAX_AGE,
 )
-from .statistics import HistoryStore, record, write_statistics
+from .statistics import HistoryStore, StatisticsWriter, record
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -308,6 +308,7 @@ class MijnIstaCoordinator(DataUpdateCoordinator):
         )
         self._last_success: Any = None
         self.history = HistoryStore(hass, entry.entry_id, entry.unique_id)
+        self.statistics = StatisticsWriter(hass)
         super().__init__(
             hass=hass,
             logger=_LOGGER,
@@ -363,8 +364,8 @@ class MijnIstaCoordinator(DataUpdateCoordinator):
         raise err
 
     async def _update_statistics(self, data: dict[str, CustomerData]) -> None:
-        """Record this fetch in the history and rewrite the daily statistics."""
-        history = await self.history.async_load()
+        """Record this fetch in the history and write changed statistics."""
+        await self.history.async_load()
         today = dt_util.now().date()
         for cuid, customer in data.items():
             cust_hist = self.history.customer(cuid)
@@ -372,9 +373,8 @@ class MijnIstaCoordinator(DataUpdateCoordinator):
                 await self._seed_from_recorder(cuid, customer, cust_hist)
                 cust_hist["_seeded"] = True
             record(cust_hist, customer, today)
-            write_statistics(self.hass, customer, cust_hist, today)
-        if history is not None:
-            await self.history.async_save()
+            await self.statistics.async_write(customer, cust_hist, today)
+        await self.history.async_save()
 
     async def _seed_from_recorder(
         self, cuid: str, customer: CustomerData, cust_hist: dict[str, Any]

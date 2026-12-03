@@ -143,6 +143,11 @@ How the days are built:
 * On first start, daily observations are seeded once from Home Assistant's own
   recorded history of the *Month* sensor, so recent months keep their detail.
 
+Writes are kept to a minimum: the statistics are running sums, so only rows
+from the first changed day on are written (normally the last few days, or the
+interval since the previous meter reading), and the small history file in
+`.storage` is only saved when something in it changed.
+
 ### Resilience
 
 A failed poll is retried once after 30 seconds. If it still fails, the last

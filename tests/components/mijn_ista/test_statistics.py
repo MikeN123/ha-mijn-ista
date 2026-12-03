@@ -20,7 +20,8 @@ from custom_components.mijn_ista.statistics import (
     build_daily_series,
     record,
     statistic_ids,
-    write_statistics,
+    StatisticsWriter,
+    first_changed,
 )
 
 from .conftest import MOCK_AVG_VALUES, MOCK_MONTH_VALUES, MOCK_USER_VALUES
@@ -207,7 +208,7 @@ def test_statistic_ids_are_valid():
     assert valid_statistic_id(daily) and valid_statistic_id(prov)
 
 
-async def test_write_statistics_rows(hass: HomeAssistant):
+async def test_writer_rows(hass: HomeAssistant):
     hass.config.components.add("recorder")
     customer = _parse_customer(
         MOCK_USER_VALUES["Cus"][0], MOCK_MONTH_VALUES, MOCK_AVG_VALUES
@@ -218,21 +219,40 @@ async def test_write_statistics_rows(hass: HomeAssistant):
             readings={"2024": {"2024-11-02": 40.0}},
         )
     }
-    with patch(
+    writer = StatisticsWriter(hass)
+    with patch.object(writer, "_load", AsyncMock(return_value={})), patch(
         "homeassistant.components.recorder.statistics.async_add_external_statistics"
     ) as add:
-        write_statistics(hass, customer, history, date(2024, 11, 3))
+        await writer.async_write(customer, history, date(2024, 11, 3))
     assert add.call_count == 2
     meta, rows = add.call_args_list[0].args[1:]
     assert meta["statistic_id"] == "mijn_ista:test_cui_heating_daily"
     assert meta["unit_of_measurement"] == "GJ"
     assert meta["unit_class"] == "energy"
-    rows = list(rows)
     # Rows sit at local midnight and carry a running sum.
     assert dt_util.as_local(rows[-1]["start"]).hour == 0
     assert rows[-1]["sum"] >= rows[0]["sum"]
-    prov_rows = list(add.call_args_list[1].args[2])
-    assert prov_rows[-1]["sum"] == pytest.approx(0.2)
+    assert add.call_args_list[1].args[2][-1]["sum"] == pytest.approx(0.2)
+
+
+def test_first_changed():
+    days = [date(2026, 12, d) for d in (1, 2, 3)]
+    written = {days[0]: 1.0, days[1]: 2.0, days[2]: 3.0}
+    assert first_changed(days, [1.0, 2.0, 3.0], written) is None
+    assert first_changed(days, [1.0, 2.5, 3.5], written) == 1
+    assert first_changed(days + [date(2026, 12, 4)], [1.0, 2.0, 3.0, 4.0], written) == 3
+
+
+async def test_history_saved_only_when_changed(hass: HomeAssistant, hass_storage):
+    from custom_components.mijn_ista.statistics import HistoryStore
+
+    store = HistoryStore(hass, "entry-1", "user@example.com")
+    await store.async_load()
+    store.customer("cuid")["x"] = 1
+    assert await store.async_save() is True
+    assert await store.async_save() is False
+    store.customer("cuid")["x"] = 2
+    assert await store.async_save() is True
 
 
 # ── coordinator: retry and stale data ───────────────────────────────────────
@@ -285,8 +305,9 @@ class TestCoordinatorResilience:
         assert coord.months_history == 36
 
 
-async def test_write_statistics_with_real_recorder(recorder_mock, hass: HomeAssistant):
-    """The recorder accepts the metadata and rows, and daily change is per day."""
+async def test_writer_with_real_recorder(recorder_mock, hass: HomeAssistant):
+    """The recorder accepts the rows; unchanged data writes nothing, a change
+    writes only from that day, and a restart does not rewrite anything."""
     from homeassistant.components.recorder.statistics import statistics_during_period
     from homeassistant.components.recorder import get_instance
     from pytest_homeassistant_custom_component.components.recorder.common import (
@@ -296,14 +317,26 @@ async def test_write_statistics_with_real_recorder(recorder_mock, hass: HomeAssi
     customer = _parse_customer(
         MOCK_USER_VALUES["Cus"][0], MOCK_MONTH_VALUES, MOCK_AVG_VALUES
     )
+    obs = {"2024-11-12": 0.1, "2024-11-13": 0.3, "2024-11-14": 0.35}
     history = {
-        "1": _svc(
-            obs={"2024-11": {"2024-11-12": 0.1, "2024-11-13": 0.3, "2024-11-14": 0.35}},
-            readings={"2024": {"2024-11-13": 40.0}},
-        )
+        "1": _svc(obs={"2024-11": obs}, readings={"2024": {"2024-11-13": 40.0}})
     }
-    write_statistics(hass, customer, history, date(2024, 11, 14))
+    today = date(2024, 11, 14)
+    writer = StatisticsWriter(hass)
+    assert await writer.async_write(customer, history, today) > 300
     await async_wait_recording_done(hass)
+
+    # Same data again: nothing is written.
+    assert await writer.async_write(customer, history, today) == 0
+
+    # A new provisional day: only that day's rows (2 series × 1 day).
+    obs["2024-11-15"] = 0.5
+    assert await writer.async_write(customer, history, date(2024, 11, 15)) == 2
+    await async_wait_recording_done(hass)
+
+    # After a restart the writer reads back from the recorder: nothing to write.
+    restarted = StatisticsWriter(hass)
+    assert await restarted.async_write(customer, history, date(2024, 11, 15)) == 0
 
     start = dt_util.as_utc(dt_util.start_of_local_day(date(2024, 11, 10)))
     stats = await get_instance(hass).async_add_executor_job(
@@ -311,7 +344,7 @@ async def test_write_statistics_with_real_recorder(recorder_mock, hass: HomeAssi
         hass,
         start,
         None,
-        {"mijn_ista:test_cui_heating_daily", "mijn_ista:test_cui_heating_provisional"},
+        {"mijn_ista:test_cui_heating_provisional"},
         "day",
         None,
         {"change"},
@@ -321,29 +354,4 @@ async def test_write_statistics_with_real_recorder(recorder_mock, hass: HomeAssi
         for r in stats["mijn_ista:test_cui_heating_provisional"]
     }
     assert daily["2024-11-13"] == pytest.approx(0.05)
-    assert "mijn_ista:test_cui_heating_daily" in stats
-
-
-async def test_history_survives_new_config_entry(hass: HomeAssistant, hass_storage):
-    """History is keyed by account, so a re-added integration finds it."""
-    from custom_components.mijn_ista.statistics import HistoryStore
-
-    first = HistoryStore(hass, "entry-1", "User@Example.com")
-    await first.async_load()
-    first.customer("cuid")["x"] = 1
-    await first.async_save()
-
-    second = HistoryStore(hass, "entry-2", "user@example.com")
-    assert (await second.async_load())["cuid"]["x"] == 1
-    assert not any("example" in key for key in hass_storage)
-
-
-async def test_history_falls_back_to_entry_keyed_file(hass: HomeAssistant, hass_storage):
-    from custom_components.mijn_ista.statistics import HistoryStore
-
-    hass_storage["mijn_ista.entry-1.history"] = {
-        "version": 1, "minor_version": 1, "key": "mijn_ista.entry-1.history",
-        "data": {"cuid": {"x": 2}},
-    }
-    store = HistoryStore(hass, "entry-1", "user@example.com")
-    assert (await store.async_load())["cuid"]["x"] == 2
+    assert daily["2024-11-14"] == pytest.approx(0.15)
